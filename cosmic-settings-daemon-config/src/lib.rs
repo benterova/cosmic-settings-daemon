@@ -35,3 +35,61 @@ impl CosmicSettingsDaemonState {
         Config::new_state(NAME, Self::VERSION)
     }
 }
+
+/// Config ID for the night light settings.
+pub const NIGHT_LIGHT_NAME: &str = "com.system76.CosmicSettings.NightLight";
+
+/// Warmest supported night light color temperature, in kelvin.
+pub const NIGHT_LIGHT_MIN_TEMPERATURE: u32 = 1000;
+/// Neutral color temperature, in kelvin. The display is not tinted at this value.
+pub const NIGHT_LIGHT_MAX_TEMPERATURE: u32 = 6500;
+/// Default night light color temperature, in kelvin.
+pub const NIGHT_LIGHT_DEFAULT_TEMPERATURE: u32 = 4000;
+
+/// When night light tints the display.
+#[derive(Debug, Default, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
+pub enum NightLightSchedule {
+    /// From local sunset to sunrise, located from the system timezone.
+    #[default]
+    SunsetToSunrise,
+    /// Between two local times, as `(hour, minute)`. The span wraps past midnight
+    /// when `start` is later than `end`.
+    Custom { start: (u8, u8), end: (u8, u8) },
+    /// At all times while enabled.
+    AlwaysOn,
+}
+
+/// Night light settings, written by COSMIC Settings and applied by the settings daemon.
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, CosmicConfigEntry)]
+#[version = 1]
+#[serde(deny_unknown_fields)]
+pub struct NightLight {
+    /// Whether night light is enabled.
+    pub enabled: bool,
+    /// Color temperature to apply while active, in kelvin.
+    pub temperature: u32,
+    /// When night light is active.
+    pub schedule: NightLightSchedule,
+}
+
+impl Default for NightLight {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            temperature: NIGHT_LIGHT_DEFAULT_TEMPERATURE,
+            schedule: NightLightSchedule::default(),
+        }
+    }
+}
+
+impl NightLight {
+    pub fn config() -> Result<Config, cosmic_config::Error> {
+        Config::new(NIGHT_LIGHT_NAME, Self::VERSION)
+    }
+
+    /// The configured temperature, clamped to the supported range.
+    pub fn clamped_temperature(&self) -> u32 {
+        self.temperature
+            .clamp(NIGHT_LIGHT_MIN_TEMPERATURE, NIGHT_LIGHT_MAX_TEMPERATURE)
+    }
+}
