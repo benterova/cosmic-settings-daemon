@@ -4,122 +4,22 @@
 // read config file for lat/long
 
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::bail;
-use chrono::{DateTime, Days, Local};
 use cosmic::config::CosmicTk;
 use cosmic::theme::CosmicTheme;
 use cosmic_config::{ConfigGet, CosmicConfigEntry};
 use cosmic_theme::{Theme, ThemeMode};
 
+use crate::sun::SunriseSunset;
+use anyhow::bail;
 use geonames::GeoPosition;
-use sunrise::{Coordinates, SolarDay, SolarEvent};
-use tokio::time::Instant;
 use tokio_stream::StreamExt;
-
-#[derive(Debug)]
-pub struct SunriseSunset {
-    last_update: DateTime<Local>,
-    sunrise: Instant,
-    sunset: Instant,
-    lat: f64,
-    long: f64,
-}
 
 pub enum ThemeMsg {
     ThemeMode(String),
     /// true if dark
     Theme(bool),
     Tk(String),
-}
-
-impl SunriseSunset {
-    pub fn new(lat: f64, long: f64, t: Option<DateTime<Local>>) -> anyhow::Result<Self> {
-        let (system_t, instant_t, t) = if let Some(t) = t {
-            let system_t = SystemTime::from(t);
-            let system_now = SystemTime::now();
-            let delta_t = system_t.duration_since(system_now)?;
-            let instant_t = Instant::now()
-                .checked_add(delta_t)
-                .ok_or(anyhow::anyhow!("Could not calculate instant"))?;
-
-            (system_t, instant_t, t)
-        } else {
-            (SystemTime::now(), Instant::now(), Local::now())
-        };
-
-        let naive_date = t.date_naive();
-        let coords = Coordinates::new(lat, long).unwrap();
-        let solar_day = SolarDay::new(coords, naive_date);
-        let sunrise = solar_day.event_time(SolarEvent::Sunrise).timestamp();
-        let sunset = solar_day.event_time(SolarEvent::Sunset).timestamp();
-
-        let Some(sunrise) =
-            UNIX_EPOCH.checked_add(std::time::Duration::from_secs(u64::try_from(sunrise)?))
-        else {
-            bail!("Failed to calculate sunrise time");
-        };
-
-        let Some(sunset) =
-            UNIX_EPOCH.checked_add(std::time::Duration::from_secs(u64::try_from(sunset)?))
-        else {
-            bail!("Failed to calculate sunset time");
-        };
-
-        let st_to_instant = |now: SystemTime, st: SystemTime| -> anyhow::Result<Instant> {
-            Ok(if st > now {
-                instant_t
-                    .checked_add(st.duration_since(now)?)
-                    .ok_or(anyhow::anyhow!("Failed to convert system time to instant"))?
-            } else {
-                instant_t
-                    .checked_sub(now.duration_since(st)?)
-                    .ok_or(anyhow::anyhow!("Failed to convert system time to instant"))?
-            })
-        };
-
-        Ok(Self {
-            last_update: t,
-            sunrise: st_to_instant(system_t, sunrise)?,
-            sunset: st_to_instant(system_t, sunset)?,
-            lat,
-            long,
-        })
-    }
-
-    pub fn is_dark(&self) -> anyhow::Result<bool> {
-        if self.last_update.date_naive() != Local::now().date_naive() {
-            bail!("SunriseSunset out of date");
-        }
-
-        let now = Instant::now();
-        Ok(now < self.sunrise || now >= self.sunset)
-    }
-
-    pub fn next(&self) -> anyhow::Result<Instant> {
-        let now = Instant::now();
-        if self.sunrise.checked_duration_since(now).is_some() {
-            Ok(self.sunrise)
-        } else if self.sunset.checked_duration_since(now).is_some() {
-            Ok(self.sunset)
-        } else {
-            bail!("SunriseSunset instants have already passed...");
-        }
-    }
-
-    pub fn update_next(&mut self) -> anyhow::Result<Instant> {
-        match self.next() {
-            Ok(i) => Ok(i),
-            Err(_) => {
-                let Some(tomorrow) = self.last_update.checked_add_days(Days::new(1)) else {
-                    bail!("Failed to calculate next date for theme auto-switch.");
-                };
-                *self = Self::new(self.lat, self.long, Some(tomorrow))?;
-                self.next()
-            }
-        }
-    }
 }
 
 pub async fn watch_theme(

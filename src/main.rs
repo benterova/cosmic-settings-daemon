@@ -34,7 +34,9 @@ mod greeter;
 mod locale;
 mod location;
 mod logind_session;
+mod night_light;
 mod pipewire;
+mod sun;
 mod theme;
 mod time;
 mod utils;
@@ -667,6 +669,9 @@ async fn main() -> ExitCode {
                 }
             });
 
+            let (night_light_tx, night_light_rx) = tokio::sync::mpsc::channel(1);
+            task::spawn_local(night_light::watch_night_light(night_light_rx));
+
             let (xkb_tx, xkb_rx) = tokio::sync::mpsc::channel(10);
             task::spawn_local(async move {
                 if let Err(err) = locale::sync_locale1(xkb_rx).await {
@@ -719,6 +724,9 @@ async fn main() -> ExitCode {
                                 && key.as_str() == theme::COSMIC_COMP_CURSOR_SIZE_KEY
                             {
                                 theme::sync_gnome_cursor_size();
+                            } else if id.as_str() == cosmic_settings_daemon_config::NIGHT_LIGHT_NAME {
+                                // A full channel already holds a pending reload.
+                                _ = night_light_tx.try_send(());
                             } else if id.as_str() == cosmic_settings_daemon_config::NAME {
                                 let mut daemon = varlink_daemon_context.lock().await;
 

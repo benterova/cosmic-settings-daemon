@@ -994,6 +994,7 @@ dependencies = [
  "memoize",
  "notify",
  "notify-rust",
+ "rustix 1.1.6",
  "serde",
  "sunrise",
  "tokio",
@@ -1003,6 +1004,7 @@ dependencies = [
  "udev 0.9.3",
  "upower-zbus",
  "walkdir",
+ "wayland-protocols-wlr",
  "zbus",
 ]
 
