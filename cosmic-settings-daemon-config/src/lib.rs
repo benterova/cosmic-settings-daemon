@@ -93,3 +93,27 @@ impl NightLight {
             .clamp(NIGHT_LIGHT_MIN_TEMPERATURE, NIGHT_LIGHT_MAX_TEMPERATURE)
     }
 }
+
+/// Config ID for the settings of the tablet edition, shared with its shade.
+pub const TABLET_NAME: &str = "io.github.cosmic_ext.Tablet";
+
+/// Settings for tablets that the settings daemon applies.
+#[derive(Debug, Default, Deserialize, Serialize, Clone, PartialEq, Eq, CosmicConfigEntry)]
+#[version = 1]
+pub struct Tablet {
+    /// Turn the built-in display with the device.
+    pub auto_rotate: bool,
+    /// Keep the display as it is, whatever the sensor says.
+    pub rotation_lock: bool,
+    /// Degrees to add to the sensor's direction, in quarter turns, when the display is off by the
+    /// same angle in every orientation.
+    pub rotation_offset: u16,
+    /// Swap clockwise and counterclockwise, when only the two sideways orientations are wrong.
+    pub rotation_invert: bool,
+}
+
+impl Tablet {
+    pub fn config() -> Result<Config, cosmic_config::Error> {
+        Config::new(TABLET_NAME, Self::VERSION)
+    }
+}
