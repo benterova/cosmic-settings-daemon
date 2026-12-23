@@ -30,6 +30,7 @@ use zbus::object_server::SignalEmitter;
 use zbus::{Connection, MatchRule, MessageStream, ObjectPath};
 mod battery;
 mod brightness_device;
+mod desktop_mode;
 mod greeter;
 mod locale;
 mod location;
@@ -676,6 +677,9 @@ async fn main() -> ExitCode {
             let (rotation_tx, rotation_rx) = tokio::sync::mpsc::channel(1);
             task::spawn_local(rotation::watch_rotation(rotation_rx));
 
+            let (desktop_mode_tx, desktop_mode_rx) = tokio::sync::mpsc::channel(1);
+            task::spawn_local(desktop_mode::watch_desktop_mode(desktop_mode_rx));
+
             let (xkb_tx, xkb_rx) = tokio::sync::mpsc::channel(10);
             task::spawn_local(async move {
                 if let Err(err) = locale::sync_locale1(xkb_rx).await {
@@ -733,6 +737,7 @@ async fn main() -> ExitCode {
                                 _ = night_light_tx.try_send(());
                             } else if id.as_str() == cosmic_settings_daemon_config::TABLET_NAME {
                                 _ = rotation_tx.try_send(());
+                                _ = desktop_mode_tx.try_send(());
                             } else if id.as_str() == cosmic_settings_daemon_config::NAME {
                                 let mut daemon = varlink_daemon_context.lock().await;
 

@@ -98,7 +98,7 @@ impl NightLight {
 pub const TABLET_NAME: &str = "io.github.cosmic_ext.Tablet";
 
 /// Settings for tablets that the settings daemon applies.
-#[derive(Debug, Default, Deserialize, Serialize, Clone, PartialEq, Eq, CosmicConfigEntry)]
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, CosmicConfigEntry)]
 #[version = 1]
 pub struct Tablet {
     /// Turn the built-in display with the device.
@@ -110,6 +110,25 @@ pub struct Tablet {
     pub rotation_offset: u16,
     /// Swap clockwise and counterclockwise, when only the two sideways orientations are wrong.
     pub rotation_invert: bool,
+    /// Behave like a desktop computer: floating windows with buttons, a dock, and a keyboard on
+    /// the screen only on request.
+    pub desktop_mode: bool,
+    /// Turn desktop mode on when a keyboard and a pointer are attached, and off when one of them is
+    /// removed. In between, a change by hand stays.
+    pub auto_desktop_mode: bool,
+}
+
+impl Default for Tablet {
+    fn default() -> Self {
+        Self {
+            auto_rotate: false,
+            rotation_lock: false,
+            rotation_offset: 0,
+            rotation_invert: false,
+            desktop_mode: false,
+            auto_desktop_mode: true,
+        }
+    }
 }
 
 impl Tablet {
