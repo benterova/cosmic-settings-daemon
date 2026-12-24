@@ -30,7 +30,8 @@ const STEPS: u8 = 8;
 const STEP: Duration = Duration::from_millis(20);
 
 /// How much of left and right each speaker plays, and the treble. The speakers as seen in
-/// landscape with the camera up: left top, left bottom, right top, right bottom.
+/// landscape with the front camera up (transform 90): left top, left bottom, right top, right
+/// bottom.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Mix {
     left: [f32; 4],
@@ -55,16 +56,16 @@ impl Mix {
             ..LANDSCAPE
         };
         match transform {
-            Transform::_90 | Transform::Flipped90 => Mix {
+            Transform::_270 | Transform::Flipped270 => Mix {
                 left: [0.0, 0.0, 1.0, 1.0],
                 ..LANDSCAPE
             },
-            Transform::Normal | Transform::Flipped => Mix {
+            Transform::_180 | Transform::Flipped180 => Mix {
                 left: [0.0, 1.0, 0.0, 1.0],
                 treble: [0.0, 0.0, LOW, LOW],
                 ..upright
             },
-            Transform::_180 | Transform::Flipped180 => Mix {
+            Transform::Normal | Transform::Flipped => Mix {
                 left: [1.0, 0.0, 1.0, 0.0],
                 treble: [LOW, LOW, 0.0, 0.0],
                 ..upright
@@ -185,10 +186,10 @@ mod tests {
     use super::*;
 
     const ALL: [Transform; 4] = [
-        Transform::_270,
-        Transform::Normal,
         Transform::_90,
         Transform::_180,
+        Transform::_270,
+        Transform::Normal,
     ];
 
     /// Where the speakers are, x to the right and y up, in landscape with the camera up
@@ -214,7 +215,7 @@ mod tests {
 
     #[test]
     fn landscape_is_neutral() {
-        assert_eq!(Mix::new(Transform::_270), LANDSCAPE);
+        assert_eq!(Mix::new(Transform::_90), LANDSCAPE);
         assert!(LANDSCAPE.command().contains("\"wideL:Gain 1\" 1.000 \"wideL:Gain 2\" -0.000"));
     }
 
