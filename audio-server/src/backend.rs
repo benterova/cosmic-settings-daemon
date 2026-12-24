@@ -7,13 +7,14 @@ use cosmic_config::ConfigSet;
 use cosmic_pipewire::{self as pipewire, Direction, NodeProps, PortType, ProfileClass};
 use cosmic_settings_audio_core::{Event, EventV1};
 use cosmic_settings_daemon_config::{CosmicSettingsDaemonConfig, CosmicSettingsDaemonState};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::SinkExt;
 use intmap::IntMap;
 use pipewire::Availability;
 use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use tokio::net::unix::pipe;
+use tokio::sync::mpsc;
 use tokio_util::codec::FramedWrite;
 
 pub type DeviceId = u32;
@@ -47,9 +48,9 @@ pub struct HeadsetProfile {
 
 pub struct Model {
     /// Varlink clients that are actively listening for events through Unix pipes.
-    subscribers: Arc<tokio::sync::Mutex<Vec<pipe::Sender>>>,
+    subscribers: Arc<tokio::sync::Mutex<Vec<Subscriber>>>,
     /// Varlink clients listening for v2 events.
-    subscribers_v2: Arc<tokio::sync::Mutex<Vec<pipe::Sender>>>,
+    subscribers_v2: Arc<tokio::sync::Mutex<Vec<Subscriber>>>,
 
     /// The sending half of a channel for sending requests to cosmic-pipewire.
     pipewire_sender: Option<pipewire::Sender>,
@@ -133,33 +134,37 @@ pub struct Model {
     pub source_mute: bool,
 }
 
-async fn emit_serialized(
-    subscribers: Arc<tokio::sync::Mutex<Vec<pipe::Sender>>>,
-    serialized: String,
-) {
-    let mut subscribers_guard = subscribers.lock().await;
-    let subscribers: Vec<pipe::Sender> = std::mem::take(&mut subscribers_guard);
-    *subscribers_guard = subscribers
-        .into_iter()
-        .map(move |subscriber| {
-            let serialized = serialized.clone();
-            async move {
-                let mut writer = FramedWrite::new(subscriber, crate::codec::EventCodec);
-                if writer.send(serialized.as_bytes()).await.is_ok() {
-                    Some(writer.into_inner())
-                } else {
-                    None
-                }
+/// How many events may wait for a client that does not read. The complete state is a few hundred events.
+const QUEUE: usize = 4096;
+
+/// A client's queue of serialized events. A task of its own writes them to the client's pipe.
+type Subscriber = mpsc::Sender<Arc<str>>;
+
+/// Write to a client from a task of its own, so that a client which stops reading holds up nobody else.
+fn spawn_writer(pipe: pipe::Sender) -> Subscriber {
+    let (sender, mut events) = mpsc::channel::<Arc<str>>(QUEUE);
+    tokio::spawn(async move {
+        let mut writer = FramedWrite::new(pipe, crate::codec::EventCodec);
+        while let Some(event) = events.recv().await {
+            if writer.send(event.as_bytes()).await.is_err() {
+                break;
             }
-        })
-        .collect::<futures_util::stream::FuturesUnordered<_>>()
-        .fold(Vec::new(), |mut retained, result| async move {
-            if let Some(subscriber) = result {
-                retained.push(subscriber);
-            }
-            retained
-        })
-        .await;
+        }
+    });
+    sender
+}
+
+/// Queue an event for every client. Clients that are gone, or whose queue is full, are dropped.
+fn emit_serialized(subscribers: &mut Vec<Subscriber>, serialized: String) {
+    let serialized: Arc<str> = serialized.into();
+    subscribers.retain(|subscriber| match subscriber.try_send(serialized.clone()) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            tracing::warn!(target: "audio-backend", "dropping a client that does not read its events");
+            false
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+    });
 }
 
 impl Model {
@@ -223,20 +228,12 @@ impl Model {
 
     /// Send events to subscribed clients.
     pub async fn emit_event(&self, event: Event) {
-        let subscribers = self.subscribers.clone();
-        let subscribers_v2 = self.subscribers_v2.clone();
-        _ = tokio::task::spawn_local(async move {
-            let serialized_v1 = ron::ser::to_string(&EventV1::from(event.clone()));
-            let serialized_v2 = ron::ser::to_string(&event);
-
-            if let Ok(serialized) = serialized_v1 {
-                emit_serialized(subscribers, serialized).await;
-            }
-            if let Ok(serialized) = serialized_v2 {
-                emit_serialized(subscribers_v2, serialized).await;
-            }
-        })
-        .await;
+        if let Ok(serialized) = ron::ser::to_string(&EventV1::from(event.clone())) {
+            emit_serialized(&mut *self.subscribers.lock().await, serialized);
+        }
+        if let Ok(serialized) = ron::ser::to_string(&event) {
+            emit_serialized(&mut *self.subscribers_v2.lock().await, serialized);
+        }
     }
 
     /// Send a message to the pipewire-rs thread.
@@ -487,7 +484,7 @@ impl Model {
                 // Emit current state to the newly-subscribed client before adding it to the subscriber queue.
                 tokio::task::spawn(async move {
                     let mut subscribers = subscribers.lock().await;
-                    let mut writer = FramedWrite::new(writer, crate::codec::EventCodec);
+                    let subscriber = spawn_writer(writer);
 
                     let current_events = devices
                         .into_iter()
@@ -559,12 +556,12 @@ impl Model {
                         });
 
                     for event in current_events {
-                        if writer.send(event.as_bytes()).await.is_err() {
+                        if subscriber.try_send(event.into()).is_err() {
                             return;
                         }
                     }
 
-                    subscribers.push(writer.into_inner());
+                    subscribers.push(subscriber);
                 });
             }
 
@@ -1399,5 +1396,30 @@ pub fn pipewire_route_to_cosmic(
             Availability::Unknown => cosmic_settings_audio_core::Availability::Unknown,
         },
         is_sink: matches!(route.direction, Direction::Output),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn a_client_that_does_not_read_holds_up_nobody() {
+        let (stuck, _never_read) = pipe::pipe().unwrap();
+        let (reading, mut reader) = pipe::pipe().unwrap();
+        let mut subscribers = vec![spawn_writer(stuck), spawn_writer(reading)];
+        let event = "x".repeat(996);
+
+        // Far more than a pipe (64 KiB) and the queue hold together.
+        for _ in 0..QUEUE + 200 {
+            emit_serialized(&mut subscribers, event.clone());
+            let mut frame = [0; 1000];
+            tokio::time::timeout(std::time::Duration::from_secs(5), reader.read_exact(&mut frame))
+                .await
+                .expect("the reading client waits for the stuck one")
+                .unwrap();
+        }
+        assert_eq!(subscribers.len(), 1);
     }
 }

@@ -21,9 +21,12 @@ tokio-util = { version = "0.7.20", features = ["codec"] }
 futures-util = { version = "0.3.34", features = ["sink"] }
 tokio = { version = "1.54.1", features = [
     "fs",
+    "io-util",
     "macros",
     "process",
+    "net",
     "rt",
+    "sync",
     "time",
 ] }
 dirs = "7.0.0"
