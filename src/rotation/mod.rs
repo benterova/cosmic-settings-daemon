@@ -19,7 +19,7 @@ use zbus::fdo::PropertiesProxy;
 use zbus::names::InterfaceName;
 
 /// How long an orientation has to last before the display turns
-const DEBOUNCE: Duration = Duration::from_millis(300);
+const DEBOUNCE: Duration = Duration::from_millis(600);
 
 /// How long to wait before the first new attempt when there is no sensor to claim. The wait
 /// doubles up to [`RETRY_MAX`].
