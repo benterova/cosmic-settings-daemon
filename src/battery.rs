@@ -70,10 +70,10 @@ async fn watch_battery_plug_events(
                 }
             }
 
-            // Delay message-sending with a task that waits 500ms before sending.
+            // Delay message-sending with a task that waits a moment before sending. The charger driver already waits for the plug to settle.
             let battery_plugged_tx = battery_plugged_tx.clone();
             debounce_task = Some(tokio::task::spawn_local(async move {
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                tokio::time::sleep(Duration::from_millis(80)).await;
                 battery_plugged_tx.send(on_battery).is_err()
             }));
         }
