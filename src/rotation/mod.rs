@@ -7,6 +7,7 @@
 //! and a built-in display is in use, because it measures for as long as somebody claims it.
 
 mod output;
+mod speakers;
 
 use std::time::Duration;
 

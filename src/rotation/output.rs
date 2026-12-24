@@ -78,6 +78,9 @@ struct AppData {
     wanted: Option<Transform>,
     /// Serial and transform of a configuration that was not answered yet
     pending: Option<(u32, Transform)>,
+    /// Last transform of the built-in display that the speakers were set for
+    heard: Option<Transform>,
+    speakers: std::sync::mpsc::Sender<Transform>,
     internal: bool,
     internal_tx: UnboundedSender<bool>,
     running: bool,
@@ -154,6 +157,8 @@ fn thread_main(
         serial: None,
         wanted: None,
         pending: None,
+        heard: None,
+        speakers: super::speakers::run(),
         internal: false,
         internal_tx,
         running: true,
@@ -194,6 +199,15 @@ impl Dispatch<ZwlrOutputManagerV1, ()> for AppData {
                 if internal != state.internal {
                     state.internal = internal;
                     _ = state.internal_tx.send(internal);
+                }
+                let transform = state
+                    .heads
+                    .values()
+                    .find(|head| head.enabled && is_internal(&head.name))
+                    .and_then(|head| head.transform);
+                if transform.is_some() && transform != state.heard {
+                    state.heard = transform;
+                    _ = transform.map(|transform| state.speakers.send(transform));
                 }
                 state.apply(qh);
             }
