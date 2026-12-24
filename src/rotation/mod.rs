@@ -21,6 +21,11 @@ use zbus::names::InterfaceName;
 /// How long an orientation has to last before the display turns
 const DEBOUNCE: Duration = Duration::from_millis(300);
 
+/// How long to wait before the first new attempt when there is no sensor to claim. The wait
+/// doubles up to [`RETRY_MAX`].
+const RETRY: Duration = Duration::from_secs(1);
+const RETRY_MAX: Duration = Duration::from_secs(60);
+
 #[zbus::proxy(
     interface = "net.hadess.SensorProxy",
     default_service = "net.hadess.SensorProxy",
@@ -97,6 +102,20 @@ pub async fn watch_rotation(mut config_rx: tokio::sync::mpsc::Receiver<()>) {
     }
 }
 
+async fn sleep_until(instant: Option<Instant>) {
+    match instant {
+        Some(instant) => tokio::time::sleep_until(instant).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Asks the sensor daemon itself, because the cached value may be from before it restarted.
+async fn has_accelerometer(properties: &PropertiesProxy<'_>) -> zbus::Result<bool> {
+    let interface = InterfaceName::from_static_str_unchecked("net.hadess.SensorProxy");
+    let value = properties.get(interface, "HasAccelerometer").await?;
+    Ok(bool::try_from(value)?)
+}
+
 async fn read_orientation(properties: &PropertiesProxy<'_>) -> zbus::Result<String> {
     let interface = InterfaceName::from_static_str_unchecked("net.hadess.SensorProxy");
     let value = properties
@@ -123,19 +142,28 @@ async fn rotate(
     let (display, mut internal_rx) = output::run();
     let mut internal = false;
     let mut claimed = false;
-    // The sensor daemon forgets its clients when it restarts
+    // The sensor daemon forgets its clients when it restarts, and finds its sensors only some time
+    // after it is on the bus. Until then it accepts a claim without an effect or an error.
     let mut retry = true;
+    let mut retry_at: Option<Instant> = None;
+    let mut wait = RETRY;
     let mut orientation = String::new();
     let mut deadline: Option<Instant> = None;
 
     loop {
         let wanted = config.auto_rotate && !config.rotation_lock && internal;
         if wanted && !claimed && retry {
-            // Wait for the next sign of life after a failure
             retry = false;
-            match sensor.claim_accelerometer().await {
+            let claim = match has_accelerometer(&properties).await {
+                Ok(true) => sensor.claim_accelerometer().await,
+                Ok(false) => Err(zbus::Error::Failure("the sensor is not there yet".into())),
+                Err(err) => Err(err),
+            };
+            match claim {
                 Ok(()) => {
                     claimed = true;
+                    retry_at = None;
+                    wait = RETRY;
                     log::info!("Claimed the accelerometer");
                     // The device may have been turned while nobody was looking. The sensor
                     // daemon tells only clients with a claim, so the cached value is of no use.
@@ -144,10 +172,16 @@ async fn rotate(
                         deadline = Some(Instant::now() + DEBOUNCE);
                     }
                 }
-                Err(err) => log::info!("No accelerometer to claim: {err}"),
+                Err(err) => {
+                    log::info!("No accelerometer to claim: {err}");
+                    retry_at = Some(Instant::now() + wait);
+                    wait = (wait * 2).min(RETRY_MAX);
+                }
             }
         } else if !wanted {
             retry = true;
+            retry_at = None;
+            wait = RETRY;
             deadline = None;
             if claimed {
                 claimed = false;
@@ -185,10 +219,14 @@ async fn rotate(
             Some(owner) = owners.next() => {
                 claimed = false;
                 retry = owner.is_some();
+                retry_at = None;
+                wait = RETRY;
             }
 
             Some(changed) = available.next() => {
                 if changed.get().await.unwrap_or(false) {
+                    // A claim from before the sensor was there counts for nothing
+                    claimed = false;
                     retry = true;
                 }
             }
@@ -200,12 +238,12 @@ async fn rotate(
                 }
             }
 
-            () = async {
-                match deadline {
-                    Some(deadline) => tokio::time::sleep_until(deadline).await,
-                    None => std::future::pending().await,
-                }
-            } => {
+            () = sleep_until(retry_at) => {
+                retry_at = None;
+                retry = true;
+            }
+
+            () = sleep_until(deadline) => {
                 deadline = None;
                 let transform =
                     transform_for(&orientation, config.rotation_offset, config.rotation_invert);
