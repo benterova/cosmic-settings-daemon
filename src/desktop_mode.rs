@@ -7,6 +7,7 @@
 //! that passes the mode on to the parts of the desktop, which all follow their configs live.
 
 use std::io;
+use std::process::{Output, Stdio};
 use std::time::Duration;
 
 use cosmic_config::{Config, ConfigGet, ConfigSet, CosmicConfigEntry, Error};
@@ -14,6 +15,7 @@ use cosmic_settings_daemon_config::{TABLET_NAME, Tablet};
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
+use tokio::process::Command;
 use tokio::sync::mpsc::Receiver;
 use tokio::time::Instant;
 
@@ -22,6 +24,13 @@ const TABLET_MODE: &str = "tablet_mode";
 /// State key: whether a keyboard and a pointer were attached when the daemon last looked. Keeps a
 /// mode that was chosen by hand over a restart with the same devices.
 const PERIPHERALS: &str = "peripherals";
+
+/// Tablet mode seldom needs these. They start when they are opened, but do not end by themselves.
+const ON_DEMAND: [&str; 3] = [
+    "cosmic-launcher.service",
+    "cosmic-app-library.service",
+    "cosmic-workspaces.service",
+];
 
 /// One device makes several events, and a Bluetooth keyboard may be away for a moment.
 const SETTLE: Duration = Duration::from_secs(2);
@@ -78,6 +87,17 @@ fn apply(desktop: bool) -> Result<(), Error> {
 
     // Last, because `in_tablet_mode` reads this one: an interrupted switch is completed later.
     set(&Config::new(COMP, 1)?, TABLET_MODE, !desktop)
+}
+
+/// Asks systemd to stop the programs that were only started for desktop mode. The programs that were
+/// opened from them go on, because their units have `KillMode=process`.
+async fn stop_on_demand(systemctl: &str) -> io::Result<Output> {
+    Command::new(systemctl)
+        .args(["--user", "--no-block", "stop"])
+        .args(ON_DEMAND)
+        .stdin(Stdio::null())
+        .output()
+        .await
 }
 
 fn in_tablet_mode() -> bool {
@@ -166,10 +186,16 @@ pub async fn watch_desktop_mode(mut config_rx: Receiver<()>) {
     let mut look_at = Some(Instant::now() + SETTLE);
 
     loop {
-        if config.desktop_mode == in_tablet_mode()
-            && let Err(err) = apply(config.desktop_mode)
-        {
-            log::error!("Failed to switch the mode: {err}");
+        if config.desktop_mode == in_tablet_mode() {
+            match apply(config.desktop_mode) {
+                Err(err) => log::error!("Failed to switch the mode: {err}"),
+                Ok(()) if !config.desktop_mode => match stop_on_demand("systemctl").await {
+                    // It also fails when one of them was never opened
+                    Ok(output) => log::debug!("Stopped the launchers: {output:?}"),
+                    Err(err) => log::error!("Cannot run systemctl: {err}"),
+                },
+                Ok(()) => {}
+            }
         }
 
         tokio::select! {
@@ -210,7 +236,7 @@ pub async fn watch_desktop_mode(mut config_rx: Receiver<()>) {
 
 #[cfg(test)]
 mod tests {
-    use super::panels;
+    use super::{panels, stop_on_demand};
 
     #[test]
     fn only_the_dock_depends_on_the_mode() {
@@ -223,6 +249,15 @@ mod tests {
         assert_eq!(
             panels(names(&["Dock", "Mine", "Panel"]), false),
             names(&["Mine", "Panel"])
+        );
+    }
+
+    #[tokio::test]
+    async fn stops_the_programs_that_start_on_demand() {
+        let output = stop_on_demand("echo").await.unwrap();
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            "--user --no-block stop cosmic-launcher.service cosmic-app-library.service cosmic-workspaces.service\n"
         );
     }
 }
