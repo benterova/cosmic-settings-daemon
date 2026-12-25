@@ -5,4 +5,4 @@ replace-with = "eyahos-libcosmic"
 
 [source.eyahos-libcosmic]
 git = "https://github.com/benterova/libcosmic"
-branch = "eyahos-shell"
+branch = "eyahos"
