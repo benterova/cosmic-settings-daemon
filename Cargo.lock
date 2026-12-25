@@ -988,6 +988,7 @@ dependencies = [
  "futures",
  "futures-util",
  "geonames",
+ "inotify",
  "libcosmic",
  "locale1-zbus",
  "log",

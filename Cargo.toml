@@ -49,6 +49,7 @@ dirs = "7.0.0"
 futures = "0.3.34"
 futures-util = "0.3.34"
 geonames = { path = "geonames" }
+inotify = { version = "0.11", default-features = false }
 libcosmic = { git = "https://github.com/pop-os/libcosmic", default-features = false }
 locale1-zbus = { git = "https://github.com/pop-os/dbus-settings-bindings" }
 log = "0.4.35"

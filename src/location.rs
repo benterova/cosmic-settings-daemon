@@ -1,12 +1,15 @@
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::io;
 use std::path::Path;
-use std::rc::Rc;
-use std::time::Duration;
+use std::sync::LazyLock;
 
-use futures::{Stream, StreamExt};
+use futures::Stream;
 pub use geonames::GeoPosition;
-use notify::{PollWatcher, RecursiveMode, Watcher};
+use inotify::{EventMask, Inotify, WatchMask};
+use tokio::io::Interest;
+use tokio::io::unix::AsyncFd;
+use tokio::sync::watch;
 
 static GEODATA: &[u8] = include_bytes!("../data/timezone-geodata.bitcode-v0-6");
 
@@ -21,54 +24,83 @@ pub fn decode_geodata() -> BTreeMap<String, GeoPosition> {
     }
 }
 
-/// Get a stream of timezone updates backed by a poll watcher.
-pub fn receive_timezones() -> (PollWatcher, impl Stream<Item = io::Result<String>>) {
-    let (tx, rx) = tokio::sync::mpsc::channel(1);
-
-    let timezone_path: Rc<Path> = Rc::from(Path::new("/etc/localtime"));
-
-    futures::executor::block_on(async {
-        _ = tx.send(()).await;
-    });
-
-    let event_handler = move |result: notify::Result<notify::Event>| {
-        if matches!(
-            result.map(|event| event.kind),
-            Ok(notify::EventKind::Modify(_))
-        ) {
-            futures::executor::block_on(async {
-                _ = tx.send(()).await;
-            })
-        }
-    };
-
-    // NOTE: Uses a poll watcher because inotify watchers automatically follow symlinks to files.
-    // We should switch back to an INotifyWatcher the moment the notify crate supports disabling symlink follows.
-    let mut watcher = notify::PollWatcher::new(
-        event_handler,
-        notify::Config::default()
-            .with_follow_symlinks(false) // NOTE: Does not currently do anything
-            .with_poll_interval(Duration::from_secs(1)),
-    )
-    .unwrap();
-
-    _ = watcher.watch(&timezone_path, RecursiveMode::NonRecursive);
-
-    let stream = tokio_stream::wrappers::ReceiverStream::new(rx).then(move |_| {
-        let timezone_path = timezone_path.clone();
-        async move {
-            let mut zoneinfo_path = timezone_path.read_link()?;
-
-            // The zoneinfo path may require resolving twice to get the correct geoname timezone.
-            if let Ok(path) = zoneinfo_path.read_link() {
-                zoneinfo_path = path;
+/// Get a stream of timezone updates: the current one first, then one per change of
+/// `/etc/localtime`.
+pub fn receive_timezones() -> impl Stream<Item = io::Result<String>> {
+    // One inotify watch for every caller.
+    static CHANGES: LazyLock<watch::Sender<()>> = LazyLock::new(|| {
+        let changes = watch::Sender::new(());
+        match watch_localtime(Path::new("/etc")) {
+            Ok(inotify) => {
+                tokio::spawn(forward_localtime_changes(inotify, changes.clone()));
             }
-
-            Ok(timezone_from_path(&zoneinfo_path))
+            Err(err) => log::error!("Failed to watch for timezone changes: {err}"),
         }
+        changes
     });
 
-    (watcher, stream)
+    let mut rx = CHANGES.subscribe();
+    rx.mark_changed();
+
+    futures::stream::unfold(rx, |mut rx| async move {
+        rx.changed().await.ok()?;
+        Some((read_timezone(Path::new("/etc/localtime")), rx))
+    })
+}
+
+fn read_timezone(timezone_path: &Path) -> io::Result<String> {
+    let mut zoneinfo_path = timezone_path.read_link()?;
+
+    // The zoneinfo path may require resolving twice to get the correct geoname timezone.
+    if let Ok(path) = zoneinfo_path.read_link() {
+        zoneinfo_path = path;
+    }
+
+    Ok(timezone_from_path(&zoneinfo_path))
+}
+
+/// Watches the directory rather than `localtime` itself, because an inotify watch on a
+/// symlink follows it. A new timezone is a new link, either created or renamed into place.
+fn watch_localtime(directory: &Path) -> io::Result<AsyncFd<Inotify>> {
+    let inotify = Inotify::init()?;
+    inotify
+        .watches()
+        .add(directory, WatchMask::CREATE | WatchMask::MOVED_TO)?;
+    AsyncFd::with_interest(inotify, Interest::READABLE)
+}
+
+/// Waits until `localtime` is replaced in the watched directory.
+async fn localtime_changed(inotify: &mut AsyncFd<Inotify>) -> io::Result<()> {
+    let mut buffer = [0; 1024];
+    loop {
+        let mut ready = inotify.readable_mut().await?;
+        let changed = match ready.get_inner_mut().read_events(&mut buffer) {
+            Ok(events) => events.into_iter().any(|event| {
+                // After an overflow the event may have been dropped, so read the link again.
+                event.mask.contains(EventMask::Q_OVERFLOW)
+                    || event.name == Some(OsStr::new("localtime"))
+            }),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                ready.clear_ready();
+                false
+            }
+            Err(err) => return Err(err),
+        };
+
+        if changed {
+            return Ok(());
+        }
+    }
+}
+
+async fn forward_localtime_changes(mut inotify: AsyncFd<Inotify>, changes: watch::Sender<()>) {
+    loop {
+        if let Err(err) = localtime_changed(&mut inotify).await {
+            log::error!("Stopped watching for timezone changes: {err}");
+            return;
+        }
+        changes.send_replace(());
+    }
 }
 
 /// Get timezone from a zoneinfo path
@@ -105,5 +137,45 @@ mod tests {
             super::timezone_from_path(path),
             String::from("Pacific/Honolulu")
         );
+    }
+
+    #[tokio::test]
+    async fn only_a_new_localtime_link_counts() {
+        use std::os::unix::fs::symlink;
+        use std::time::Duration;
+
+        let directory =
+            std::env::temp_dir().join(format!("cosmic-localtime-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir(&directory).unwrap();
+        let mut inotify = super::watch_localtime(&directory).unwrap();
+        let localtime = directory.join("localtime");
+        let wait = Duration::from_millis(200);
+
+        std::fs::write(directory.join("adjtime"), "").unwrap();
+        let other = tokio::time::timeout(wait, super::localtime_changed(&mut inotify)).await;
+        assert!(other.is_err());
+
+        // Created in place, as `ln -sf` does.
+        symlink("/usr/share/zoneinfo/America/Denver", &localtime).unwrap();
+        tokio::time::timeout(wait, super::localtime_changed(&mut inotify))
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Renamed over the old link, as timedated does.
+        let temporary = directory.join("localtime.new");
+        symlink("/usr/share/zoneinfo/Pacific/Honolulu", &temporary).unwrap();
+        std::fs::rename(&temporary, &localtime).unwrap();
+        tokio::time::timeout(wait, super::localtime_changed(&mut inotify))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            super::read_timezone(&localtime).unwrap(),
+            "Pacific/Honolulu"
+        );
+
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 }

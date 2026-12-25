@@ -107,7 +107,7 @@ pub async fn watch_theme(
 
     // TODO allow preference for config file instead?
     let geodata = crate::location::decode_geodata();
-    let (_location_handle, location_updates) = crate::location::receive_timezones();
+    let location_updates = crate::location::receive_timezones();
     futures::pin_mut!(location_updates);
 
     let (_time_handle, time_changes) = crate::time::watch_time_changes().await?;
