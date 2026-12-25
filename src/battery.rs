@@ -4,7 +4,6 @@ use std::path::Path;
 use std::pin::Pin;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::Receiver;
-use tokio::sync::mpsc::error::TryRecvError;
 use tokio_stream::StreamExt;
 use upower_zbus::{BatteryLevel, BatteryType, DeviceProxy, UPowerProxy};
 
@@ -124,7 +123,9 @@ pub async fn low_power_monitor() {
     let (mut is_on_battery, battery_plug_watch) = watch_battery_plug_events(&conn, &upower).await;
 
     let (nag_tx, nag_rx) = tokio::sync::mpsc::channel(1);
-    tokio::task::spawn_local(critical_battery_nag(nag_rx));
+    tokio::task::spawn_local(critical_battery_nag(nag_rx, || {
+        crate::pipewire::play_sound("Pop", "battery-low")
+    }));
 
     loop {
         tokio::select! {
@@ -213,22 +214,27 @@ pub async fn low_power_monitor() {
     }
 }
 
-/// Repeatedly emit critical battery alert until the system begins charging.
-async fn critical_battery_nag(mut watch: Receiver<bool>) {
+const CRITICAL_SOUNDS: u32 = 3;
+const FIRST_CRITICAL_SOUND_DELAY: Duration = Duration::from_secs(3);
+const CRITICAL_SOUND_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Sound the critical battery alert a few times. `true` means the battery is critical and
+/// discharging, which starts the count again. `false` stops the alert.
+async fn critical_battery_nag(mut watch: Receiver<bool>, mut play: impl FnMut()) {
+    let mut left = 0;
+    let mut delay = FIRST_CRITICAL_SOUND_DELAY;
     loop {
-        match watch.recv().await {
-            Some(true) => loop {
-                tokio::time::sleep(Duration::from_secs(3)).await;
-
-                match watch.try_recv() {
-                    Err(TryRecvError::Empty) | Ok(true) => (),
-                    _ => break,
-                }
-
-                crate::pipewire::play_sound("Pop", "battery-low");
-            },
-            Some(false) => (),
-            None => break,
+        tokio::select! {
+            message = watch.recv() => {
+                let Some(discharging) = message else { break };
+                left = if discharging { CRITICAL_SOUNDS } else { 0 };
+                delay = FIRST_CRITICAL_SOUND_DELAY;
+            }
+            () = tokio::time::sleep(delay), if left > 0 => {
+                play();
+                left -= 1;
+                delay = CRITICAL_SOUND_INTERVAL;
+            }
         }
     }
 }
@@ -246,4 +252,42 @@ fn on_ac_plug(is_plugged: bool, battery_level: BatteryLevel) {
     };
 
     crate::pipewire::play_sound(theme, sound);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    #[tokio::test(start_paused = true)]
+    async fn critical_alert_stops_after_a_few_sounds() {
+        let played = Rc::new(Cell::new(0));
+        let count = played.clone();
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let script = async move {
+            let wait = |seconds| tokio::time::sleep(Duration::from_secs(seconds));
+
+            tx.send(true).await.unwrap();
+            wait(4).await;
+            assert_eq!(played.get(), 1);
+            wait(600).await;
+            assert_eq!(played.get(), 3);
+
+            // Unplugged again while still critical.
+            tx.send(true).await.unwrap();
+            wait(4).await;
+            assert_eq!(played.get(), 4);
+
+            // Charging, between two sounds.
+            tx.send(false).await.unwrap();
+            wait(600).await;
+            assert_eq!(played.get(), 4);
+        };
+
+        tokio::join!(
+            critical_battery_nag(rx, move || count.set(count.get() + 1)),
+            script
+        );
+    }
 }
