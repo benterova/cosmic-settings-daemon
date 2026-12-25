@@ -89,12 +89,11 @@ fn apply(desktop: bool) -> Result<(), Error> {
     set(&Config::new(COMP, 1)?, TABLET_MODE, !desktop)
 }
 
-/// Asks systemd to stop the programs that were only started for desktop mode. The programs that were
-/// opened from them go on, because their units have `KillMode=process`.
-async fn stop_on_demand(systemctl: &str) -> io::Result<Output> {
+/// Asks systemd to stop a program that was only started for desktop mode. The programs that were
+/// opened from it go on, because its unit has `KillMode=process`.
+async fn stop_on_demand(systemctl: &str, unit: &str) -> io::Result<Output> {
     Command::new(systemctl)
-        .args(["--user", "--no-block", "stop"])
-        .args(ON_DEMAND)
+        .args(["--user", "--no-block", "stop", unit])
         .stdin(Stdio::null())
         .output()
         .await
@@ -189,11 +188,15 @@ pub async fn watch_desktop_mode(mut config_rx: Receiver<()>) {
         if config.desktop_mode == in_tablet_mode() {
             match apply(config.desktop_mode) {
                 Err(err) => log::error!("Failed to switch the mode: {err}"),
-                Ok(()) if !config.desktop_mode => match stop_on_demand("systemctl").await {
-                    // It also fails when one of them was never opened
-                    Ok(output) => log::debug!("Stopped the launchers: {output:?}"),
-                    Err(err) => log::error!("Cannot run systemctl: {err}"),
-                },
+                Ok(()) if !config.desktop_mode => {
+                    // One call each: systemctl can refuse them all when one was never opened
+                    for unit in ON_DEMAND {
+                        match stop_on_demand("systemctl", unit).await {
+                            Ok(output) => log::debug!("Stopped {unit}: {output:?}"),
+                            Err(err) => log::error!("Cannot run systemctl: {err}"),
+                        }
+                    }
+                }
                 Ok(()) => {}
             }
         }
@@ -253,11 +256,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stops_the_programs_that_start_on_demand() {
-        let output = stop_on_demand("echo").await.unwrap();
+    async fn stops_a_program_that_starts_on_demand() {
+        let output = stop_on_demand("echo", "cosmic-launcher.service")
+            .await
+            .unwrap();
         assert_eq!(
             String::from_utf8(output.stdout).unwrap(),
-            "--user --no-block stop cosmic-launcher.service cosmic-app-library.service cosmic-workspaces.service\n"
+            "--user --no-block stop cosmic-launcher.service\n"
         );
     }
 }
