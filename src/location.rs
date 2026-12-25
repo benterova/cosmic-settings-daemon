@@ -66,7 +66,9 @@ fn watch_localtime(directory: &Path) -> io::Result<AsyncFd<Inotify>> {
     inotify
         .watches()
         .add(directory, WatchMask::CREATE | WatchMask::MOVED_TO)?;
-    AsyncFd::with_interest(inotify, Interest::READABLE)
+    // SAFETY: AsyncFd takes ownership of the inotify instance, so its descriptor stays open.
+    let inotify = unsafe { AsyncFd::register_with_interest(inotify, Interest::READABLE) };
+    inotify.map_err(|why| io::Error::other(why.to_string()))
 }
 
 /// Waits until `localtime` is replaced in the watched directory.
