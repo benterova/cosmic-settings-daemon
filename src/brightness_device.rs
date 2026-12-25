@@ -24,15 +24,18 @@ pub struct BrightnessDevice {
     subsystem: Option<&'static str>,
     sysname: Option<String>,
     max_brightness: Option<u32>,
-    brightness_dcc: Arc<DdcThread>,
+    /// Only set without a sysfs backlight: looking for DDC monitors scans the I2C buses.
+    brightness_dcc: Option<Arc<DdcThread>>,
 }
 
 impl Drop for BrightnessDevice {
     fn drop(&mut self) {
-        let mut g = self.brightness_dcc.brightness.lock().unwrap();
-        *g = (g.0, true);
+        if let Some(ddc) = &self.brightness_dcc {
+            let mut g = ddc.brightness.lock().unwrap();
+            *g = (g.0, true);
 
-        self.brightness_dcc.condvar.notify_all();
+            ddc.condvar.notify_all();
+        }
     }
 }
 
@@ -103,7 +106,7 @@ impl BrightnessDevice {
             subsystem: None,
             sysname: None,
             max_brightness: if displays_empty { None } else { Some(100) },
-            brightness_dcc,
+            brightness_dcc: Some(brightness_dcc),
         }
     }
 
@@ -111,11 +114,12 @@ impl BrightnessDevice {
         let path = format!("/sys/class/{}/{}/max_brightness", subsystem, sysname);
         let value = fs::read_to_string(&path).await?;
         let max_brightness = u32::from_str(value.trim()).map_err(invalid_data)?;
-        let mut external = Self::external();
-        external.subsystem = Some(subsystem);
-        external.sysname = Some(sysname);
-        external.max_brightness = Some(max_brightness);
-        Ok(external)
+        Ok(Self {
+            subsystem: Some(subsystem),
+            sysname: Some(sysname),
+            max_brightness: Some(max_brightness),
+            brightness_dcc: None,
+        })
     }
 
     pub async fn brightness(&self) -> io::Result<u32> {
@@ -126,9 +130,11 @@ impl BrightnessDevice {
             ret = u32::from_str(value.trim()).map_err(invalid_data);
         }
 
-        if ret.is_err() {
-            if self.brightness_dcc.loading.load(std::sync::atomic::Ordering::Acquire) {
-                return Ok(self.brightness_dcc.brightness.lock().unwrap().0.into());
+        if ret.is_err()
+            && let Some(ddc) = &self.brightness_dcc
+        {
+            if ddc.loading.load(std::sync::atomic::Ordering::Acquire) {
+                return Ok(ddc.brightness.lock().unwrap().0.into());
             }
             for mut d in Display::enumerate() {
                 if d.update_capabilities().is_err() {
@@ -248,13 +254,15 @@ impl BrightnessDevice {
         // Keyboard LEDs and other subsystems can still use 0.
         let clamped = value.clamp(self.min_brightness(), self.max_brightness.unwrap_or(100));
 
-        let b_dcc = (clamped * 100 / self.max_brightness.unwrap_or(100)) as u16;
-        {
-            let mut g = self.brightness_dcc.brightness.lock().unwrap();
-            *g = (b_dcc, g.1);
-        }
+        if let Some(ddc) = &self.brightness_dcc {
+            let b_dcc = (clamped * 100 / self.max_brightness.unwrap_or(100)) as u16;
+            {
+                let mut g = ddc.brightness.lock().unwrap();
+                *g = (b_dcc, g.1);
+            }
 
-        self.brightness_dcc.condvar.notify_all();
+            ddc.condvar.notify_all();
+        }
 
         if let Some((subsystem, sysname)) = self.subsystem.zip(self.sysname.as_ref()) {
             logind_session
